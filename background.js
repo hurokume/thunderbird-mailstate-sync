@@ -1,21 +1,19 @@
 /**
  * MailState Sync (Local canonical + Downloads mirror + Dropbox)
  *
- * ✅ Current spec (as of 2026-09-18)
- * - Local canonical: storage.local KEY_LOCAL_STATE
- * - Local JSON mirror file: Downloads/thunderbird_backup/state.local.json (overwrite)
+ * - Local state: storage.local KEY_LOCAL_STATE
+ * - Optional JSON copy: Downloads/thunderbird_backup/state.local.json
  * - Dropbox: /thunderbird_backup/state.json
- * - A (writer): on local changes -> pending -> debounce flush -> upload; on failure retry every 5min
- * - B (reader): detects Dropbox updates (cursor + longpoll via alarms) and applies only deltas
- * - Sync targets: read/unread state and message folder location
- * - Read conflict: read wins over unread (headerMessageId key)
- * - Folder conflict: causally later move, then newest timestamp wins
- * - Empty folders: delete on the destination only when the source scan and the
- *   live destination both report the folder empty
- * - Cloud pull (manual): resolve read conflicts, then apply
- *
- * ✅ Performance:
- * - Delta apply: only messages whose resolved read state or folder differs
+ * - Local changes mark the state pending; a debounced flush uploads it and
+ *   failed uploads retry every 5 minutes.
+ * - Other PCs watch Dropbox (cursor + longpoll on an alarm) and apply only
+ *   the messages that changed.
+ * - Synced: read/unread and folder location, keyed by Message-ID.
+ * - Read conflicts: read wins over unread.
+ * - Folder conflicts: a move made after seeing the other one wins; otherwise
+ *   the later timestamp.
+ * - Empty folders are deleted only when the source scan and this PC both
+ *   report them empty.
  */
 
 const KEY_OPTIONS = "options";
@@ -39,9 +37,7 @@ const RETRY_PERIOD_MIN = 5;
 const WATCH_ALARM = "watchDropboxChanges";
 const WATCH_PERIOD_MIN = 1;
 
-// ✅ apply中イベント抑止フラグ
 let IS_APPLYING = false;
-let SUPPRESSED_EVENTS = 0;
 
 // storage.local get/set is not an atomic read-modify-write. Serialize event
 // writes and sync commits so a read event cannot overwrite a concurrent move.
@@ -52,10 +48,55 @@ function enqueueSyncOperation(operation) {
     return result;
 }
 
-function suppressApplyEvent() {
-    if (!IS_APPLYING) return false;
-    SUPPRESSED_EVENTS++;
+// Thunderbird reports our own moves and read changes through the same events
+// as the user's. Before each change, apply notes what it expects to see, and
+// the event for it is dropped. Every other event is the user's and is kept,
+// even while an apply is running.
+const APPLY_ECHO_TTL_MS = 10 * 60 * 1000;
+const applyEchoes = new Map();
+
+function echoKey(kind, hid, value) { return `${kind}\n${hid}\n${value}`; }
+
+function expectApplyEcho(kind, hid, value) {
+    if (!hid) return;
+    const key = echoKey(kind, hid, value);
+    applyEchoes.set(key, {
+        count: (applyEchoes.get(key)?.count ?? 0) + 1,
+        expires: Date.now() + APPLY_ECHO_TTL_MS
+    });
+}
+
+function takeApplyEcho(kind, hid, value) {
+    const now = Date.now();
+    for (const [key, entry] of applyEchoes) {
+        if (entry.expires < now) applyEchoes.delete(key);
+    }
+    const key = echoKey(kind, hid, value);
+    const entry = applyEchoes.get(key);
+    if (!entry) return false;
+    if (--entry.count <= 0) applyEchoes.delete(key);
     return true;
+}
+
+// User events wait in the sync queue behind a running apply. Until they are
+// recorded, apply must leave those messages alone; otherwise it would move a
+// message the user just sorted back to where the old record says it was.
+const heldUserEvents = new Map();
+
+function holdUserEvent(kind, hid) {
+    const key = `${kind}\n${hid}`;
+    heldUserEvents.set(key, (heldUserEvents.get(key) ?? 0) + 1);
+}
+
+function releaseUserEvent(kind, hid) {
+    const key = `${kind}\n${hid}`;
+    const count = (heldUserEvents.get(key) ?? 0) - 1;
+    if (count > 0) heldUserEvents.set(key, count);
+    else heldUserEvents.delete(key);
+}
+
+function userEventHeld(kind, hid) {
+    return !!hid && heldUserEvents.has(`${kind}\n${hid}`);
 }
 
 // ========================
@@ -674,7 +715,7 @@ async function uploadNowWithConflictResolution() {
             await exportLocalMirrorFile(saved);
             await setSyncMeta({ lastUploadOk: true, lastUploadAt: Date.now(), lastError: "", pending: false, applyPending: false });
 
-            // ✅ Aがupload成功したrevをwatchにも保存（Bの検知精度UP）
+            // Remember our own revision so the next poll does not treat it as new.
             if (up.rev) {
                 await saveDropboxWatch({ lastStateRev: up.rev, lastCheckedAt: Date.now() });
             }
@@ -1038,19 +1079,22 @@ async function applyResolvedMessageRecord(
     let moved = 0;
     const errors = [];
 
-    if (applyRead && typeof rec?.read === "boolean" && message.read !== rec.read) {
+    const hid = message.headerMessageId;
+    if (applyRead && typeof rec?.read === "boolean" && message.read !== rec.read && !userEventHeld("read", hid)) {
+        expectApplyEcho("read", hid, rec.read);
         try {
             await browser.messages.update(message.id, { read: rec.read });
             applied = 1;
             dlog(`${logPrefix} UPDATE ok`, { msgId: message.id, read: rec.read });
         } catch (e) {
+            takeApplyEcho("read", hid, rec.read);
             derr(`${logPrefix} update failed`, { msgId: message.id, read: rec.read }, e);
             errors.push(`update ${message.id}: ${String(e?.message ?? e)}`);
         }
     }
 
     const targetPath = (rec?.folderPath ?? "").toString();
-    if (applyFolder && targetPath && message.folder?.path !== targetPath) {
+    if (applyFolder && targetPath && message.folder?.path !== targetPath && !userEventHeld("move", hid)) {
         if (!browser.messages || typeof browser.messages.move !== "function") {
             derr(`${logPrefix} move unavailable`, { msgId: message.id, targetPath });
             errors.push(`move ${message.id}: messages.move unavailable`);
@@ -1073,6 +1117,7 @@ async function applyResolvedMessageRecord(
         // The same named hierarchy can have a different API path on this PC.
         if (message.folder?.path === destination.path) return { applied, moved, errors };
 
+        expectApplyEcho("move", hid, destination.path);
         try {
             await browser.messages.move([message.id], folderReference(destination));
             moved = 1;
@@ -1082,6 +1127,7 @@ async function applyResolvedMessageRecord(
                 to: targetPath
             });
         } catch (e) {
+            takeApplyEcho("move", hid, destination.path);
             derr(`${logPrefix} move failed`, {
                 msgId: message.id,
                 from: message.folder?.path ?? null,
@@ -1150,8 +1196,7 @@ async function applyDeltaToThunderbird(delta) {
         }
 
         if (errors.length) throw new Error(`Thunderbird apply failed (${errors.length}): ${errors.slice(0, 3).join("; ")}`);
-        dlog("DELTA apply done", { total: delta.toProcess.length, applied, moved, notFound, skippedNoAccount, suppressed: SUPPRESSED_EVENTS });
-        SUPPRESSED_EVENTS = 0;
+        dlog("DELTA apply done", { total: delta.toProcess.length, applied, moved, notFound, skippedNoAccount });
 
         return { ok: true, total: delta.toProcess.length, applied, moved, notFound, skippedNoAccount };
     } finally {
@@ -1388,8 +1433,7 @@ async function applyStateToThunderbird(state) {
         const folderResult = await deleteFoldersEmptyOnBothSides(state, selectedEmails, emailToLocalId, prefixes);
 
         await reportApplyProgress({ stage: "done", processed: total, total, applied, moved, notFound, skippedNoAccount, foldersDeleted: folderResult.deleted });
-        dlog("APPLY done", { applied, moved, notFound, skippedNoAccount, foldersDeleted: folderResult.deleted, suppressedEvents: SUPPRESSED_EVENTS });
-        SUPPRESSED_EVENTS = 0;
+        dlog("APPLY done", { applied, moved, notFound, skippedNoAccount, foldersDeleted: folderResult.deleted });
 
         return { ok: true, applied, moved, notFound, skippedNoAccount, foldersDeleted: folderResult.deleted };
     } finally {
@@ -1399,19 +1443,6 @@ async function applyStateToThunderbird(state) {
 
 // ---------------- Local update on events (A: diff updates) ----------------
 async function updateLocalFromMessage(message, override = {}) {
-    if (IS_APPLYING) {
-        SUPPRESSED_EVENTS++;
-        if (SUPPRESSED_EVENTS <= 20 || SUPPRESSED_EVENTS % 200 === 0) {
-            dlog("event suppressed during apply", {
-                suppressed: SUPPRESSED_EVENTS,
-                headerMessageId: message?.headerMessageId,
-                folder: message?.folder?.path,
-                read: message?.read
-            });
-        }
-        return;
-    }
-
     const opt = await getOptions();
     if (!isSyncConfigured(opt)) return;
 
@@ -1432,11 +1463,17 @@ async function updateLocalFromMessage(message, override = {}) {
     const state = await loadLocalState();
     const prev = state.messages?.[hid];
     const read = typeof override.read === "boolean" ? override.read : !!message.read;
-    const updateRead = override.updateRead !== false;
-    const updateFolder = override.updateFolder !== false;
-    const folderNames = updateFolder && accountId
+    // Delivery on another PC is an observation, not a new read action or move.
+    // Keep any known intent, including state received before the mail itself.
+    const observeOnly = override.observeOnly === true;
+    const updateRead = !observeOnly && override.updateRead !== false;
+    const updateFolder = !observeOnly && override.updateFolder !== false;
+    const folderNames = (updateFolder || observeOnly) && accountId
         ? getFolderNamesByPath(await getAccountRootFolder(accountId)).get(folderPath)
         : null;
+    const observedLocation = { folderPath, folderNames };
+    const needsApply = observeOnly && prev &&
+        (!sameFolderLocation(prev, observedLocation) || !!prev.read !== read);
     ensureAccountAndFolder(state, email, folderPath);
     const folderStateChanged = markFolderNonEmpty(state, email, folderPath);
     let rec;
@@ -1444,7 +1481,7 @@ async function updateLocalFromMessage(message, override = {}) {
 
     if (!prev) {
         rec = makeRecord({ accountEmail: email, folderPath, read });
-        // Reading an untracked message only observes its current location.
+        // Reading or receiving untracked mail only observes its location.
         // It must not compete with a move already recorded by another client.
         if (!updateFolder) rec.folderTs = 0;
         recordChanged = true;
@@ -1475,18 +1512,22 @@ async function updateLocalFromMessage(message, override = {}) {
         }
     }
 
-    if (validFolderNames(folderNames) && JSON.stringify(rec.folderNames) !== JSON.stringify(folderNames)) {
+    if (validFolderNames(folderNames) && sameFolderLocation(rec, observedLocation) &&
+        JSON.stringify(rec.folderNames) !== JSON.stringify(folderNames)) {
         rec.folderNames = folderNames;
         recordChanged = true;
     }
 
-    if (!recordChanged && !folderStateChanged) return;
+    if (!recordChanged && !folderStateChanged && !needsApply) return;
 
     upsertMessageRecord(state, hid, rec);
 
     await saveLocalState(state);
 
-    await setSyncMeta({ pending: true });
+    // The baseline can already equal Dropbox although this newly received
+    // copy has never been applied. Request reconciliation even without a new
+    // Dropbox revision or an effective delta between the stored records.
+    await setSyncMeta({ pending: true, ...(needsApply ? { applyPending: true } : {}) });
     scheduleLocalFlush();
 }
 
@@ -1674,14 +1715,55 @@ async function* messageListPages(firstPage) {
     }
 }
 
+// Marks the user's messages before they wait in the queue, so an apply that
+// is already running skips them. Echoes of that apply's own changes are dropped.
+function queueUserMessageEvent(kind, firstPage, valueOf, record, label) {
+    const held = [];
+    const keep = (messages) => (messages ?? []).filter((m) => {
+        const hid = m?.headerMessageId;
+        if (!hid) return true;
+        if (takeApplyEcho(kind, hid, valueOf(m))) return false;
+        holdUserEvent(kind, hid);
+        held.push(hid);
+        return true;
+    });
+    const first = keep(firstPage?.messages);
+    if (!first.length && !firstPage?.id) return Promise.resolve();
+    const collected = (async () => {
+        const all = [...first];
+        let page = firstPage;
+        while (page?.id) {
+            page = await browser.messages.continueList(page.id);
+            all.push(...keep(page?.messages));
+        }
+        return all;
+    })();
+    collected.catch(() => {});
+
+    return enqueueSyncOperation(async () => {
+        try {
+            for (const message of await collected) {
+                await record(await hydrateMessageIfNeeded(message));
+            }
+        } catch (e) {
+            derr(`${label} handler failed`, e);
+        } finally {
+            for (const hid of held) releaseUserEvent(kind, hid);
+        }
+    });
+}
+
 browser.messages.onNewMailReceived.addListener(
     async (folder, messageList) => {
-        if (suppressApplyEvent()) return;
         return enqueueSyncOperation(async () => {
             try {
                 for await (const messages of messageListPages(messageList)) {
                     for (const m of messages) {
-                        await updateLocalFromMessage(m, { folderPath: m.folder?.path ?? folder?.path ?? null });
+                        const full = await hydrateMessageIfNeeded(m);
+                        await updateLocalFromMessage(full, {
+                            folderPath: full?.folder?.path ?? folder?.path ?? null,
+                            observeOnly: true
+                        });
                     }
                 }
             } catch (e) {
@@ -1693,43 +1775,22 @@ browser.messages.onNewMailReceived.addListener(
 );
 
 browser.messages.onUpdated.addListener(async (message, changedProperties) => {
-    if (suppressApplyEvent()) return;
-    return enqueueSyncOperation(async () => {
-        try {
-            if (typeof changedProperties?.read !== "boolean") return;
-
-            const full = await hydrateMessageIfNeeded(message);
-
-            // changedProperties.read が来ているのに full.read が更新前の値のケースに保険で override
-            await updateLocalFromMessage(full, {
-                read: changedProperties.read,
-                updateRead: true,
-                updateFolder: false
-            });
-        } catch (e) {
-            derr("onUpdated handler failed", e);
-        }
-    });
+    const read = changedProperties?.read;
+    if (typeof read !== "boolean") return;
+    // full.read can still hold the old value, so pass the reported one.
+    return queueUserMessageEvent("read", { messages: [message] }, () => read,
+        (full) => updateLocalFromMessage(full, { read, updateRead: true, updateFolder: false }),
+        "onUpdated");
 });
 
 browser.messages.onMoved.addListener(async (originalMessages, movedMessages) => {
-    if (suppressApplyEvent()) return;
-    return enqueueSyncOperation(async () => {
-        try {
-            for await (const messages of messageListPages(movedMessages)) {
-                for (const message of messages) {
-                    const full = await hydrateMessageIfNeeded(message);
-                    await updateLocalFromMessage(full, {
-                        folderPath: full?.folder?.path ?? null,
-                        updateRead: false,
-                        updateFolder: true
-                    });
-                }
-            }
-        } catch (e) {
-            derr("onMoved handler failed", e);
-        }
-    });
+    return queueUserMessageEvent("move", movedMessages, (m) => m?.folder?.path ?? null,
+        (full) => updateLocalFromMessage(full, {
+            folderPath: full?.folder?.path ?? null,
+            updateRead: false,
+            updateFolder: true
+        }),
+        "onMoved");
 });
 
 

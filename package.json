@@ -1,6 +1,6 @@
 {
   "name": "thunderbird-mailstate-sync",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "description": "Publication and regression checks for MailState Sync",
   "license": "MPL-2.0",
