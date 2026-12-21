@@ -80,7 +80,18 @@ The build runs regression tests and release checks, creates an XPI and source ZI
 
 Every push to `main` runs the same build in GitHub Actions. Open the **Build XPI** run under **Actions** and download `mailstate-sync-<commit SHA>` from **Artifacts** to get the XPI, source ZIP, and SHA-256 sums. Artifacts are retained for 30 days.
 
+To publish a release, set the version in `manifest.json` and `package.json`, and change the CHANGELOG heading to start with that version (for example `# 0.9.1 ...`). Commit, then push a matching tag:
+
+```powershell
+git tag v0.9.1
+git push origin v0.9.1
+```
+
+The workflow builds the same files and attaches the XPI, source ZIP, and SHA-256 sums to a new GitHub Release, using that CHANGELOG section as the notes. It fails without publishing if the tag does not match the manifest version or the CHANGELOG has no section for it. Versions with a hyphen, such as `1.0.0-beta.1`, are marked as pre-releases.
+
 `main`へのpush時にもGitHub Actionsで同じビルドを実行します。**Actions**の**Build XPI**実行結果を開き、**Artifacts**の`mailstate-sync-<commit SHA>`からXPI・ソースZIP・SHA-256チェックサムをダウンロードできます。保存期間は30日です。
+
+リリースを公開するときは、`manifest.json`と`package.json`の版を上げ、CHANGELOGの見出しをその版で始めます（例：`# 0.9.1 ...`）。コミットしてから、同じ版のタグ（例：`v0.9.1`）をpushすると、XPI・ソースZIP・SHA-256チェックサムを添付したGitHub Releaseが作られます。説明文にはCHANGELOGの該当部分を使います。タグと版が違うときや、CHANGELOGに該当する見出しがないときは公開せずに止まります。
 
 - `settings.js`: defaults and account selection.
 - `dropbox-client.js`: Dropbox requests, PKCE authorization, and token renewal.

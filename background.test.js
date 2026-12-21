@@ -440,6 +440,128 @@ test("a full scan preserves an unchanged startup location with a zero timestamp"
     assert.equal(message.folder.id, destination.id);
 });
 
+for (const sync of ["uploadNowWithConflictResolution", "pullCloudStateAndApply", "pollDropboxChangesAndApply"]) {
+    test(`receiving mail on B cannot overwrite A's destination during ${sync}`, async (t) => {
+        const { context, events, store, message, inbox, destination } = syncFixture(t);
+        delete store.localState.messages.id;
+        await events.newMail.listener(inbox, { messages: [structuredClone(message)] });
+        const uploads = [];
+        context.uploadDropboxState = async (_token, state) => {
+            uploads.push(structuredClone(state));
+            return { ok: true, rev: "uploaded" };
+        };
+        await run(context, `${sync}()`);
+        for (const upload of uploads) assert.equal(upload.messages.id.folderPath, destination.path);
+        assert.equal(message.folder.id, destination.id);
+        assert.equal(store.localState.messages.id.folderTs, 200);
+    });
+}
+
+for (const sync of ["flushLocalAndMaybeUpload", "pollDropboxChangesAndApply"]) {
+    test(`mail received after its cloud state was cached is moved by ${sync}`, async (t) => {
+        const { context, events, browser, store, message, inbox, destination } = syncFixture(t);
+        context.testCloud.messages.id.folderNames = ["受信トレイ", "案件"];
+        const list = browser.messages.list;
+        browser.messages.list = async () => ({ messages: [] });
+        await run(context, "pollDropboxChangesAndApply()");
+        assert.equal(store.localState.messages.id.folderPath, destination.path);
+        browser.messages.list = list;
+        await events.newMail.listener(inbox, { messages: [structuredClone(message)] });
+        assert.equal(store.syncMeta.applyPending, true);
+        assert.deepEqual(store.localState.messages.id.folderNames, ["受信トレイ", "案件"]);
+        context.dropboxLongpoll = async () => ({ changes: false });
+        context.uploadDropboxState = async () => ({ ok: true, rev: "uploaded" });
+        if (sync === "flushLocalAndMaybeUpload") store.options.watchEnabled = false;
+        await run(context, `${sync}()`);
+        assert.equal(message.folder.id, destination.id);
+        assert.equal(message.read, true);
+        assert.equal(store.localState.messages.id.folderTs, 200);
+        assert.equal(store.syncMeta.applyPending, false);
+    });
+}
+
+test("failed reconciliation of newly received mail retries without a new cloud revision", async (t) => {
+    const { context, events, browser, store, message, inbox, destination } = syncFixture(t);
+    store.localState.messages.id = structuredClone(context.testCloud.messages.id);
+    await events.newMail.listener(inbox, { messages: [structuredClone(message)] });
+    const move = browser.messages.move;
+    browser.messages.move = async () => { throw new Error("temporarily locked"); };
+    context.dropboxLongpoll = async () => ({ changes: false });
+    await assert.rejects(run(context, "pollDropboxChangesAndApply()"), /temporarily locked/);
+    assert.equal(store.syncMeta.applyPending, true);
+    assert.equal(store.localState.messages.id.folderTs, 200);
+    browser.messages.move = move;
+    await run(context, "pollDropboxChangesAndApply()");
+    assert.equal(message.folder.id, destination.id);
+    assert.equal(store.syncMeta.applyPending, false);
+});
+
+test("new mail consumes every page and retains names without creating move history", async (t) => {
+    const { events, browser, store, message, inbox } = syncFixture(t);
+    delete store.localState.messages.id;
+    const pages = [];
+    browser.messages.continueList = async id => {
+        pages.push(id);
+        return { messages: [{ ...message, id: 8, headerMessageId: "second" }] };
+    };
+    await events.newMail.listener(inbox, { id: "next-page", messages: [structuredClone(message)] });
+    assert.deepEqual(pages, ["next-page"]);
+    for (const hid of ["id", "second"]) {
+        assert.equal(store.localState.messages[hid].folderTs, 0);
+        assert.deepEqual(store.localState.messages[hid].folderNames, ["受信トレイ"]);
+    }
+    assert.equal(store.syncMeta.pending, true);
+    assert.notEqual(store.syncMeta.applyPending, true);
+});
+
+test("receiving mail already in the synchronized named folder needs no reconciliation", async (t) => {
+    const { events, store, message, destination } = syncFixture(t);
+    store.localState.messages.id = {
+        ...store.localState.messages.id,
+        folderPath: "/foreign-token", folderNames: ["受信トレイ", "案件"]
+    };
+    message.folder = destination;
+    await events.newMail.listener(destination, { messages: [structuredClone(message)] });
+    assert.equal(store.localState.messages.id.folderPath, "/foreign-token");
+    assert.equal(store.localState.messages.id.folderTs, 100);
+    assert.notEqual(store.syncMeta.applyPending, true);
+});
+
+test("a move recorded on A survives B's later delivery and both clients converge", async (t) => {
+    const a = syncFixture(t);
+    const b = syncFixture(t);
+    let cloud = run(a.context, "normalizeState(testCloud)");
+    cloud.messages = structuredClone(a.store.localState.messages);
+    for (const client of [a, b]) {
+        client.context.loadDropboxState = async () => ({ state: structuredClone(cloud), rev: "shared" });
+        client.context.uploadDropboxState = async (_token, state) => {
+            cloud = structuredClone(state);
+            return { ok: true, rev: "shared" };
+        };
+    }
+    run(a.context, "Date.now = () => 1000");
+    run(b.context, "Date.now = () => 2000");
+    a.message.folder = a.destination;
+    await a.events.moved.listener({ messages: [] }, { messages: [structuredClone(a.message)] });
+    await a.events.message.listener({ type: "UPLOAD_NOW" });
+    delete b.store.localState.messages.id;
+    await b.events.newMail.listener(b.inbox, { messages: [structuredClone(b.message)] });
+    await b.events.message.listener({ type: "UPLOAD_NOW" });
+    assert.equal(cloud.messages.id.folderPath, a.destination.path);
+    assert.equal(b.message.folder.id, b.destination.id);
+    // A subsequent intentional move back on B must still synchronize to A.
+    b.message.folder = b.inbox;
+    await b.events.moved.listener({ messages: [] }, { messages: [structuredClone(b.message)] });
+    await b.events.message.listener({ type: "UPLOAD_NOW" });
+    a.browser.messages.move = async (_ids, folderId) => {
+        a.message.folder = folderId === a.inbox.id ? a.inbox : a.destination;
+    };
+    await a.events.message.listener({ type: "PULL_AND_APPLY" });
+    assert.equal(cloud.messages.id.folderPath, b.inbox.path);
+    assert.equal(a.message.folder.id, a.inbox.id);
+    assert.equal(a.store.localState.messages.id.folderTs, b.store.localState.messages.id.folderTs);
+});
+
 test("overlapping read and move events preserve both independent changes", async (t) => {
     const { events, store, message, destination } = syncFixture(t);
     await Promise.all([
@@ -510,6 +632,47 @@ test("events generated by applying a move do not become fresh local edits", asyn
     assert.equal(store.localState.messages.id.folderTs, 200);
     assert.equal(store.localState.messages.id.folderBaseTs, undefined);
     assert.notEqual(store.syncMeta?.pending, true);
+});
+
+test("a move the user makes during a full apply is kept, not reverted", async (t) => {
+    const { events, browser, store, message, root } = syncFixture(t);
+    const archive = { id: "archive", accountId: "account-1", name: "Archive", path: "/Archive", subFolders: [] };
+    root.subFolders.push(archive);
+    const list = browser.messages.list;
+    let userMove;
+    browser.messages.list = async (folderId) => {
+        const page = await list(folderId);
+        if (!userMove && folderId === "inbox") {
+            // The index is already built from the old location.
+            const moved = { ...structuredClone(message), folder: archive };
+            message.folder = archive;
+            userMove = events.moved.listener({ messages: [] }, { messages: [moved] });
+        }
+        return page;
+    };
+    const result = await events.message.listener({ type: "PULL_AND_APPLY" });
+    await userMove;
+    assert.equal(result.ok, true);
+    assert.equal(message.folder.id, "archive");
+    assert.equal(message.read, true);
+    assert.equal(store.localState.messages.id.folderPath, "/Archive");
+    assert.ok(store.localState.messages.id.folderTs > 200);
+    assert.equal(store.syncMeta.pending, true);
+});
+
+test("a move made by a failed apply is not recorded as the user's move", async (t) => {
+    const { events, browser, store, message, destination } = syncFixture(t);
+    let echo;
+    browser.messages.update = async () => { throw new Error("read update failed"); };
+    browser.messages.move = async () => {
+        message.folder = destination;
+        echo = events.moved.listener({ messages: [] }, { messages: [structuredClone(message)] });
+    };
+    const result = await events.message.listener({ type: "PULL_AND_APPLY" });
+    await echo;
+    assert.equal(result.ok, false);
+    assert.equal(store.localState.messages.id.folderPath, "/Inbox");
+    assert.equal(store.localState.messages.id.folderTs, 100);
 });
 
 test("Dropbox longpoll does not block recording local moves", async (t) => {
